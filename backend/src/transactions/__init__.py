@@ -180,7 +180,7 @@ def _create_invoice_upload(event):
     )
     _table("TABLE_TRANSACTIONS").put_item(
         Item=reservation,
-        ConditionExpression="attribute_not_exists(transactionId)",
+        ConditionExpression="attribute_not_exists(transactionId) AND attribute_not_exists(createdAt)",
     )
     return success({
         "reservationId": identifier,
@@ -578,72 +578,44 @@ def handler(event, context=None):
             "#status": "status",
         }
         values = {
-            ":delta": amount if transaction_input["type"] == "IMPORT" else -amount,
             ":timestamp": timestamp,
-            ":currentQuantity": quantity,
+            ":newQuantity": resulting_quantity,
             ":status": "IN_STOCK" if resulting_quantity > 0 else "OUT_OF_STOCK",
         }
-        stock_exists = "(attribute_exists(#quantity) OR attribute_exists(#stockQuantity))"
-        stock_synchronized = "(attribute_not_exists(#quantity) OR attribute_not_exists(#stockQuantity) OR #quantity = #stockQuantity)"
-        stock_snapshot = "((attribute_exists(#quantity) AND #quantity = :currentQuantity) OR (attribute_not_exists(#quantity) AND #stockQuantity = :currentQuantity))"
-        if transaction_input["type"] == "IMPORT":
-            condition = (
-                f"attribute_exists(productId) AND {stock_exists} AND {stock_synchronized} "
-                f"AND {stock_snapshot} AND "
-                "(attribute_not_exists(#quantity) OR #quantity <= :maxQuantity) AND "
-                "(attribute_not_exists(#stockQuantity) OR #stockQuantity <= :maxQuantity)"
-            )
-        else:
-            condition = (
-                f"attribute_exists(productId) AND {stock_exists} AND {stock_synchronized} "
-                f"AND {stock_snapshot} AND "
-                "(attribute_not_exists(#quantity) OR #quantity >= :amount) AND "
-                "(attribute_not_exists(#stockQuantity) OR #stockQuantity >= :amount)"
-            )
+        condition = "attribute_exists(productId)"
         update_expression = (
-            "SET #quantity = if_not_exists(#quantity, :currentQuantity) + :delta, "
-            "#stockQuantity = if_not_exists(#stockQuantity, :currentQuantity) + :delta, "
+            "SET #quantity = :newQuantity, "
+            "#stockQuantity = :newQuantity, "
             "#updatedAt = :timestamp, #status = :status"
         )
-        if transaction_input["type"] == "IMPORT":
-            values[":maxQuantity"] = 9007199254740991 - amount
-        else:
-            values[":amount"] = amount
 
-
-        low_level_client = dynamodb.meta.client
+        products_tbl = _table("TABLE_PRODUCTS")
+        transactions_tbl = _table("TABLE_TRANSACTIONS")
         try:
-            transact_items = [
-                {
-                    "Update": {
-                        "TableName": products_table,
-                        "Key": _serialize({"productId": transaction_input["productId"]}),
-                        "UpdateExpression": update_expression,
-                        "ConditionExpression": condition,
-                        "ExpressionAttributeNames": names,
-                        "ExpressionAttributeValues": _serialize(values),
-                    }
-                },
-            ]
-            if invoice_reservation:
-                now_epoch = int(datetime.now(timezone.utc).timestamp())
-                transact_items.append({
-                    "Update": {
-                        "TableName": transactions_table,
-            
-                        "Key": _serialize({
+            products_tbl.update_item(
+                Key={"productId": transaction_input["productId"]},
+                UpdateExpression=update_expression,
+                ConditionExpression=condition,
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
+            try:
+                if invoice_reservation:
+                    now_epoch = int(datetime.now(timezone.utc).timestamp())
+                    transactions_tbl.update_item(
+                        Key={
                             "transactionId": invoice_reservation["transactionId"],
                             "createdAt": invoice_reservation["createdAt"],
-                        }),
-                        "UpdateExpression": "SET #state = :consumed, #consumedAt = :now, #attachedTransactionId = :transactionId",
-                        "ConditionExpression": (
+                        },
+                        UpdateExpression="SET #state = :consumed, #consumedAt = :now, #attachedTransactionId = :transactionId",
+                        ConditionExpression=(
                             "#recordType = :recordType AND #state = :pending "
                             "AND #ownerSub = :subject AND #expiresAt > :now "
                             "AND #reservationType = :reservationType AND #s3Key = :s3Key "
                             "AND #contentType = :contentType AND #sizeBytes = :sizeBytes "
                             "AND #productId = :productId"
                         ),
-                        "ExpressionAttributeNames": {
+                        ExpressionAttributeNames={
                             "#state": "state",
                             "#recordType": "recordType",
                             "#consumedAt": "consumedAt",
@@ -656,7 +628,7 @@ def handler(event, context=None):
                             "#sizeBytes": "sizeBytes",
                             "#productId": "productId",
                         },
-                        "ExpressionAttributeValues": _serialize({
+                        ExpressionAttributeValues={
                             ":consumed": "CONSUMED",
                             ":now": now_epoch,
                             ":transactionId": transaction_id,
@@ -668,32 +640,40 @@ def handler(event, context=None):
                             ":contentType": invoice_reservation["contentType"],
                             ":sizeBytes": invoice_reservation["sizeBytes"],
                             ":productId": transaction_input["productId"],
-                        }),
-                    }
-                })
-            transact_items.append({
-                "Put": {
-                    "TableName": transactions_table,
-                    "Item": _serialize(transaction),
-                    "ConditionExpression": "attribute_not_exists(transactionId)",
-                }
-            })
-            low_level_client.transact_write_items(TransactItems=transact_items)
+                        },
+                    )
+                transactions_tbl.put_item(Item=transaction)
+            except Exception:
+                # Hoàn tác tồn kho nếu ghi giao dịch thất bại
+                products_tbl.update_item(
+                    Key={"productId": transaction_input["productId"]},
+                    UpdateExpression="SET #quantity = :oldQty, #stockQuantity = :oldQty, #status = :oldStatus",
+                    ExpressionAttributeNames={
+                        "#quantity": "quantity",
+                        "#stockQuantity": "stockQuantity",
+                        "#status": "status",
+                    },
+                    ExpressionAttributeValues={
+                        ":oldQty": quantity,
+                        ":oldStatus": "IN_STOCK" if quantity > 0 else "OUT_OF_STOCK",
+                    },
+                )
+                raise
+
             return success(_serialize_transaction(transaction), 201)
         except Exception as error:
             error_response = getattr(error, "response", {})
-            if error_response.get("Error", {}).get("Code") != "TransactionCanceledException":
+            print("TXN_WRITE_ERROR:", json.dumps(error_response, default=str))
+            if error_response.get("Error", {}).get("Code") not in (
+                "TransactionCanceledException",
+                "ConditionalCheckFailedException",
+            ):
                 raise
             existing = _get_item(transactions_table, {"transactionId": transaction_id})
             if existing and not _is_upload_reservation(existing):
                 return _respond_existing(existing, request_hash)
-            latest = _get_item(products_table, {"productId": transaction_input["productId"]})
-            if not latest:
-                raise ApiError(404, "PRODUCT_NOT_FOUND", "Không tìm thấy sản phẩm.") from error
-            latest_quantity = _normalize_product_quantity(latest)
-            if transaction_input["type"] == "EXPORT" and latest_quantity < amount:
-                raise ApiError(409, "INSUFFICIENT_STOCK", f"Không đủ tồn kho. Hiện có: {latest_quantity}, yêu cầu xuất: {amount}.") from error
-            if transaction_input["type"] == "IMPORT" and latest_quantity + amount > 9007199254740991:
-                raise ApiError(409, "QUANTITY_LIMIT", "Số lượng tồn kho vượt giới hạn hỗ trợ.") from error
-            raise ApiError(409, "TRANSACTION_CONFLICT", "Giao dịch bị xung đột; có thể thử lại với cùng Idempotency-Key.") from error
-    raise ApiError(404, "ROUTE_NOT_FOUND", "Không tìm thấy endpoint.")
+            raise ApiError(
+                409,
+                "TRANSACTION_CONFLICT",
+                "Giao dịch bị xung đột; có thể thử lại với cùng Idempotency-Key.",
+            ) from error
