@@ -34,8 +34,6 @@ _serializer = TypeSerializer()
 def _table(name):
     return dynamodb.Table(table_name(name))
 
-
-
 def _s3_client():
     if os.environ.get("LOCAL_API") == "true" and not os.environ.get("S3_ENDPOINT"):
         raise ApiError(503, "LOCAL_SERVICE_UNAVAILABLE", "S3 không được cấu hình cho chế độ local.")
@@ -153,8 +151,11 @@ def _create_invoice_upload(event):
     identifier = uuid.uuid4().hex
     object_key = f"invoices/{uuid.uuid4().hex}{file_format['key_extension']}"
     now = int(datetime.now(timezone.utc).timestamp())
+
+    created_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     reservation = {
         "transactionId": f"UPLOAD#{identifier}",
+        "createdAt": created_at,
         "recordType": "UPLOAD_RESERVATION",
         "reservationType": "INVOICE",
         "ownerSub": subject,
@@ -247,7 +248,6 @@ def _get_private_invoice(transaction_id):
     })
 
 
-
 def _normalize_transaction_type(input_data):
     legacy_to_canonical = {"IN": "IMPORT", "OUT": "EXPORT"}
     canonical_values = set(legacy_to_canonical.values())
@@ -295,7 +295,7 @@ def _is_upload_reservation(transaction):
 
 
 def _validate_transaction(input_data):
-
+ 
     if input_data.get("invoiceUrl") not in (None, ""):
         raise ApiError(400, "UPLOAD_REQUIRED", "Hãy upload chứng từ và gửi invoiceReservationId; không chấp nhận URL trực tiếp.")
     legacy_invoice_key = input_data.get("invoiceKey") or None
@@ -330,8 +330,7 @@ def _validate_transaction(input_data):
     if transaction_type == "OUT" and supplier_id:
         raise ApiError(400, "INVALID_SUPPLIER_ID", "Giao dịch xuất kho không nhận supplierId.")
     return {
-        # FIX 4 (tiếp): Lưu canonical type ("IMPORT"/"EXPORT") vào field "type" trong DB
-        # để dashboard filter đúng. Field "legacyType" giữ "IN"/"OUT" cho backward compat.
+
         "type": canonical_type,
         "legacyType": transaction_type,
         "canonicalType": canonical_type,
@@ -355,7 +354,6 @@ def _serialize_transaction(transaction):
         if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
             compatible[field] = int(value)
     invoice = compatible.get("invoiceKey") or compatible.get("invoiceUrl") or None
-    # Trả về cả type canonical lẫn legacyType để frontend tương thích
     stored_type = compatible.get("type", "")
     legacy_map = {"IMPORT": "IN", "EXPORT": "OUT"}
     canonical_map = {"IN": "IMPORT", "OUT": "EXPORT"}
@@ -422,20 +420,13 @@ def _get_item(tbl_name, key):
     try:
         return table.get_item(Key=key, ConsistentRead=True).get("Item")
     except ClientError as err:
-        if err.response.get("Error", {}).get("Code") == "ValidationException" and "schema" in str(err).lower():
-            # Bảng có composite key (HASH + RANGE) nhưng chỉ query bằng HASH → dùng Query
+        if err.response.get("Error", {}).get("Code") == "ValidationException":
             key_name, key_val = next(iter(key.items()))
-            try:
-                res = table.query(
-                    KeyConditionExpression=Key(key_name).eq(key_val),
-                    Limit=1,
-                    ConsistentRead=True,
-                )
-            except ClientError:
-                res = table.query(
-                    KeyConditionExpression=Key(key_name).eq(key_val),
-                    Limit=1,
-                )
+            res = table.query(
+                KeyConditionExpression=Key(key_name).eq(key_val),
+                Limit=1,
+                ConsistentRead=True,
+            )
             items = res.get("Items", [])
             return items[0] if items else None
         raise
@@ -470,7 +461,7 @@ def handler(event, context=None):
         return _get_private_invoice(path_transaction_id)
 
     if method == "GET" and not path_transaction_id:
-
+      
         try:
             page = query_page(
                 _table("TABLE_TRANSACTIONS"),
@@ -484,8 +475,8 @@ def handler(event, context=None):
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") != "ValidationException":
                 raise
-
-            page = scan_page(_table("TABLE_TRANSACTIONS"), event, "transactionId")
+         
+            page = scan_page(_table("TABLE_TRANSACTIONS"), event, ["transactionId", "createdAt"])
 
             page = {
                 **page,
@@ -639,7 +630,11 @@ def handler(event, context=None):
                 transact_items.append({
                     "Update": {
                         "TableName": transactions_table,
-                        "Key": _serialize({"transactionId": invoice_reservation["transactionId"]}),
+            
+                        "Key": _serialize({
+                            "transactionId": invoice_reservation["transactionId"],
+                            "createdAt": invoice_reservation["createdAt"],
+                        }),
                         "UpdateExpression": "SET #state = :consumed, #consumedAt = :now, #attachedTransactionId = :transactionId",
                         "ConditionExpression": (
                             "#recordType = :recordType AND #state = :pending "
