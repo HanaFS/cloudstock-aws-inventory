@@ -1,21 +1,21 @@
 const ReportsModule = (() => {
-   
+
   let transactionList = [];
   let filterTxnKeyword = "";
   let filterTxnType = "ALL";
   let filterTxnPerformer = "ALL";
 
-   
+
   let logList = [];
   let filterLogLevel = "ALL";
   let filterLogKeyword = "";
 
-   
+
   async function loadData() {
     await Promise.all([loadTransactions(), loadLogs()]);
   }
 
-   
+
 
   async function loadTransactions() {
     const tbody = document.getElementById("report-txn-table-body");
@@ -36,7 +36,7 @@ const ReportsModule = (() => {
         console.warn("Không thể tải giao dịch từ API:", txnRes.reason);
       }
 
-       
+
       const supMap = {};
       suppliers.forEach((s) => {
         supMap[s.supplierId] = s.name;
@@ -81,7 +81,7 @@ const ReportsModule = (() => {
 
   function getFilteredTransactions() {
     return transactionList.filter((t) => {
-       
+
       const kw = filterTxnKeyword.toLowerCase();
       const matchKeyword =
         !kw ||
@@ -89,7 +89,7 @@ const ReportsModule = (() => {
         (t.productName && t.productName.toLowerCase().includes(kw)) ||
         (t.transactionId && t.transactionId.toLowerCase().includes(kw));
 
-       
+
       let matchType = filterTxnType === "ALL";
       if (!matchType) {
         if (filterTxnType === "IN") {
@@ -101,7 +101,7 @@ const ReportsModule = (() => {
         }
       }
 
-       
+
       const matchPerformer =
         filterTxnPerformer === "ALL" || t.performedBy === filterTxnPerformer;
 
@@ -302,12 +302,12 @@ const ReportsModule = (() => {
         </thead>
         <tbody>
           ${filtered
-            .slice(0, 35)
-            .map(
-              (t) => {
-                const isIN = t.type === "IN" || t.type === "IMPORT";
-                const amount = Number(t.amount ?? t.quantity) || 0;
-                return `
+        .slice(0, 35)
+        .map(
+          (t) => {
+            const isIN = t.type === "IN" || t.type === "IMPORT";
+            const amount = Number(t.amount ?? t.quantity) || 0;
+            return `
             <tr class="pdf-tr">
               <td class="pdf-td col-mono"><strong>${t.transactionId}</strong></td>
               <td class="pdf-td col-mono">${formatDateTime(t.timestamp || t.createdAt)}</td>
@@ -323,17 +323,16 @@ const ReportsModule = (() => {
               <td class="pdf-td text-secondary">${t.supplierName ? `NCC: ${t.supplierName}` : t.reason || "-"}</td>
             </tr>
           `;
-              }
-            )
-            .join("")
           }
+        )
+        .join("")
+      }
         </tbody>
       </table>
 
-      ${
-        filtered.length > 35
-          ? `<p class="pdf-notice">(Hiển thị 35 trên tổng số ${filtered.length} bản ghi trong file in PDF)</p>`
-          : ""
+      ${filtered.length > 35
+        ? `<p class="pdf-notice">(Hiển thị 35 trên tổng số ${filtered.length} bản ghi trong file in PDF)</p>`
+        : ""
       }
 
       <div class="pdf-sign-row">
@@ -368,7 +367,7 @@ const ReportsModule = (() => {
       });
   }
 
-   
+
 
 
   async function loadLogs() {
@@ -470,11 +469,11 @@ const ReportsModule = (() => {
       .join("");
   }
 
-   
+
 
 
   function simulateCloudWatchEvent() {
-     
+
     const eventTypes = [
       {
         stream: "/aws/lambda/s3UploadPresignedUrl",
@@ -493,7 +492,7 @@ const ReportsModule = (() => {
       },
     ];
 
-     
+
     const ev = eventTypes[Math.floor(Math.random() * eventTypes.length)];
 
     if (typeof MockDataStore !== "undefined") {
@@ -515,11 +514,11 @@ const ReportsModule = (() => {
     }
   }
 
-   
+
 
 
   function setupFilters() {
-     
+
     const searchTxn = document.getElementById("report-search-txn");
     const typeTxn = document.getElementById("report-filter-type");
     const performerTxn = document.getElementById("report-filter-performer");
@@ -558,7 +557,7 @@ const ReportsModule = (() => {
       });
     }
 
-     
+
     const searchLog = document.getElementById("report-search-log");
     const levelLog = document.getElementById("report-filter-log-level");
     const refreshLogBtn = document.getElementById("btn-refresh-cloudwatch-logs");
@@ -592,7 +591,7 @@ const ReportsModule = (() => {
     }
   }
 
-   
+
 
 
   function formatNumber(n) {
@@ -633,7 +632,7 @@ const ReportsModule = (() => {
       .replace(/'/g, "&#039;");
   }
 
-   
+
 
 
   function init() {
@@ -646,7 +645,7 @@ const ReportsModule = (() => {
     init();
   }
 
-   
+
   return {
     init,
     loadData,

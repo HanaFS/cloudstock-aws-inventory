@@ -5,14 +5,14 @@ import re
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
-from urllib.parse import urlsplit
 
 import boto3
 from boto3.dynamodb.conditions import Key
 from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
-from ..common.dynamodb import dynamodb, query_page
+
+from ..common.dynamodb import dynamodb, query_page, scan_page, table_name
 from ..common.http import ApiError, parse_body, require_any_group, success, with_error_handling
 
 PRODUCT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -31,64 +31,31 @@ INVOICE_FORMATS = {
 _serializer = TypeSerializer()
 
 
-def _env_var(*names):
-    for n in names:
-        val = os.environ.get(n)
-        if val:
-            return val
-    raise KeyError(f"Missing required environment variable, looked for: {names}")
-
-
-def _transactions_table_name():
-    return _env_var("TABLE_TRANSACTIONS", "TRANSACTIONS_TABLE")
-
-
-def _products_table_name():
-    return _env_var("TABLE_PRODUCTS", "PRODUCTS_TABLE")
-
-
-def _suppliers_table_name():
-    return _env_var("TABLE_SUPPLIERS", "SUPPLIERS_TABLE")
-
-
-def _invoices_bucket_name():
-    return _env_var("BUCKET_NAME", "INVOICES_BUCKET")
-
-
 def _table(name):
-    if name in ("TRANSACTIONS_TABLE", "TABLE_TRANSACTIONS"):
-        return dynamodb.Table(_transactions_table_name())
-    if name in ("PRODUCTS_TABLE", "TABLE_PRODUCTS"):
-        return dynamodb.Table(_products_table_name())
-    if name in ("SUPPLIERS_TABLE", "TABLE_SUPPLIERS"):
-        return dynamodb.Table(_suppliers_table_name())
-    return dynamodb.Table(_env_var(name))
+    return dynamodb.Table(table_name(name))
 
-
-def _client():
-    return dynamodb.meta.client
 
 
 def _s3_client():
-    endpoint = os.environ.get("S3_ENDPOINT_URL")
-    local = os.environ.get("AWS_SAM_LOCAL") == "true" or bool(os.environ.get("DYNAMODB_ENDPOINT"))
-    if local:
-        parsed = urlsplit(endpoint or "")
-        if parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1"):
-            raise ApiError(503, "LOCAL_S3_NOT_CONFIGURED", "Configure an HTTP loopback S3-compatible endpoint for local invoice operations.")
-    options = {"region_name": os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"}
-    if endpoint:
-        options["endpoint_url"] = endpoint
-    if local:
-        options["aws_access_key_id"] = "local"
-        options["aws_secret_access_key"] = "local"
+    if os.environ.get("LOCAL_API") == "true" and not os.environ.get("S3_ENDPOINT"):
+        raise ApiError(503, "LOCAL_SERVICE_UNAVAILABLE", "S3 không được cấu hình cho chế độ local.")
+    options = {}
+    if os.environ.get("S3_ENDPOINT"):
+        options["endpoint_url"] = os.environ["S3_ENDPOINT"]
     return boto3.client("s3", **options)
+
+
+def _invoices_bucket_name():
+    bucket = os.environ.get("BUCKET_NAME")
+    if not bucket:
+        raise RuntimeError("BUCKET_NAME environment variable is required.")
+    return bucket
 
 
 def _validate_invoice_upload(body):
     product_id = body.get("productId")
     if not isinstance(product_id, str) or not PRODUCT_ID_PATTERN.fullmatch(product_id):
-        raise ApiError(400, "INVALID_PRODUCT_ID", "productId is invalid.")
+        raise ApiError(400, "INVALID_PRODUCT_ID", "productId không hợp lệ.")
     filename = body.get("filename")
     content_type = body.get("contentType")
     size_bytes = body.get("sizeBytes")
@@ -101,45 +68,45 @@ def _validate_invoice_upload(body):
         or "\\" in filename
         or any(ord(char) < 32 for char in filename)
     ):
-        raise ApiError(400, "INVALID_FILENAME", "filename must be a simple file name.")
+        raise ApiError(400, "INVALID_FILENAME", "filename phải là tên file đơn giản.")
     file_format = INVOICE_FORMATS.get(content_type) if isinstance(content_type, str) else None
     if not file_format or os.path.splitext(filename)[1].lower() not in file_format["extensions"]:
-        raise ApiError(400, "UNSUPPORTED_INVOICE_TYPE", "Use a PDF, JPEG, PNG, or WebP file with a matching extension.")
+        raise ApiError(400, "UNSUPPORTED_INVOICE_TYPE", "Chứng từ phải là PDF, JPEG, PNG hoặc WebP.")
     if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or not 1 <= size_bytes <= MAX_INVOICE_BYTES:
-        raise ApiError(400, "INVALID_INVOICE_SIZE", f"sizeBytes must be between 1 and {MAX_INVOICE_BYTES}.")
+        raise ApiError(400, "INVALID_INVOICE_SIZE", f"sizeBytes phải từ 1 đến {MAX_INVOICE_BYTES}.")
     return product_id, content_type, size_bytes, file_format
 
 
 def _invoice_reservation(identifier, subject, transaction_id, product_id, allow_consumed=False):
     if not isinstance(identifier, str) or not INVOICE_RESERVATION_PATTERN.fullmatch(identifier):
-        raise ApiError(404, "UPLOAD_RESERVATION_NOT_FOUND", "Invoice upload reservation not found.")
+        raise ApiError(404, "UPLOAD_RESERVATION_NOT_FOUND", "Không tìm thấy reservation upload chứng từ.")
     reservation = _get_item(
-        _transactions_table_name(), {"transactionId": f"UPLOAD#{identifier}"}
+        table_name("TABLE_TRANSACTIONS"), {"transactionId": f"UPLOAD#{identifier}"}
     )
     if not reservation or reservation.get("recordType") != "UPLOAD_RESERVATION" or reservation.get("reservationType") != "INVOICE":
-        raise ApiError(404, "UPLOAD_RESERVATION_NOT_FOUND", "Invoice upload reservation not found.")
+        raise ApiError(404, "UPLOAD_RESERVATION_NOT_FOUND", "Không tìm thấy reservation upload chứng từ.")
     if reservation.get("ownerSub") != subject:
-        raise ApiError(403, "UPLOAD_RESERVATION_FORBIDDEN", "This invoice upload belongs to another user.")
+        raise ApiError(403, "UPLOAD_RESERVATION_FORBIDDEN", "Reservation này thuộc về người dùng khác.")
     if allow_consumed:
         if (
             reservation.get("state") != "CONSUMED"
             or reservation.get("attachedTransactionId") != transaction_id
             or reservation.get("productId") != product_id
         ):
-            raise ApiError(409, "UPLOAD_RESERVATION_CONFLICT", "Invoice reservation is not consumed by this transaction.")
+            raise ApiError(409, "UPLOAD_RESERVATION_CONFLICT", "Reservation chứng từ không khớp với giao dịch này.")
     else:
         now = int(datetime.now(timezone.utc).timestamp())
         if reservation.get("state") != "PENDING" or not isinstance(reservation.get("expiresAt"), int) or reservation["expiresAt"] <= now:
-            raise ApiError(409, "UPLOAD_RESERVATION_EXPIRED", "Invoice upload reservation is expired or already consumed.")
+            raise ApiError(409, "UPLOAD_RESERVATION_EXPIRED", "Reservation upload chứng từ đã hết hạn hoặc đã được dùng.")
     if not isinstance(reservation.get("s3Key"), str) or not INVOICE_GENERATED_OBJECT_PATTERN.fullmatch(reservation["s3Key"]):
-        raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Invoice reservation has an invalid object key.")
+        raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Reservation chứng từ có object key không hợp lệ.")
     if reservation.get("contentType") not in INVOICE_FORMATS:
-        raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Invoice reservation has an invalid content type.")
+        raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Reservation chứng từ có content type không hợp lệ.")
     size_bytes = reservation.get("sizeBytes")
     if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or not 1 <= size_bytes <= MAX_INVOICE_BYTES:
-        raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Invoice reservation has an invalid size.")
+        raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Reservation chứng từ có kích thước không hợp lệ.")
     if reservation.get("productId") != product_id:
-        raise ApiError(409, "UPLOAD_PRODUCT_MISMATCH", "Invoice upload is reserved for a different product.")
+        raise ApiError(409, "UPLOAD_PRODUCT_MISMATCH", "Reservation upload chứng từ dành cho sản phẩm khác.")
     return reservation
 
 
@@ -151,17 +118,17 @@ def _verify_invoice_object(reservation):
         metadata = s3.head_object(Bucket=bucket, Key=key)
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
-            raise ApiError(409, "UPLOAD_OBJECT_MISSING", "Uploaded invoice object was not found.") from error
+            raise ApiError(409, "UPLOAD_OBJECT_MISSING", "Không tìm thấy object chứng từ đã upload.") from error
         raise
     if metadata.get("ContentLength") != reservation["sizeBytes"]:
-        raise ApiError(400, "UPLOAD_SIZE_MISMATCH", "Uploaded invoice size does not match its reservation.")
+        raise ApiError(400, "UPLOAD_SIZE_MISMATCH", "Kích thước chứng từ không khớp với reservation.")
     if metadata.get("ContentType") != reservation["contentType"]:
-        raise ApiError(400, "UPLOAD_TYPE_MISMATCH", "Uploaded invoice content type does not match its reservation.")
+        raise ApiError(400, "UPLOAD_TYPE_MISMATCH", "Content type chứng từ không khớp với reservation.")
     try:
         result = s3.get_object(Bucket=bucket, Key=key, Range="bytes=0-11")
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
-            raise ApiError(409, "UPLOAD_OBJECT_MISSING", "Uploaded invoice object was not found.") from error
+            raise ApiError(409, "UPLOAD_OBJECT_MISSING", "Không tìm thấy object chứng từ đã upload.") from error
         raise
     body = result["Body"]
     try:
@@ -176,7 +143,7 @@ def _verify_invoice_object(reservation):
     else:
         valid = header.startswith(file_format["signature"])
     if not valid:
-        raise ApiError(400, "INVALID_INVOICE_CONTENT", "Uploaded bytes do not match the declared invoice type.")
+        raise ApiError(400, "INVALID_INVOICE_CONTENT", "Nội dung file không khớp với loại chứng từ đã khai báo.")
 
 
 def _create_invoice_upload(event):
@@ -210,7 +177,7 @@ def _create_invoice_upload(event):
         ExpiresIn=INVOICE_URL_TTL_SECONDS,
         HttpMethod="PUT",
     )
-    _table("TRANSACTIONS_TABLE").put_item(
+    _table("TABLE_TRANSACTIONS").put_item(
         Item=reservation,
         ConditionExpression="attribute_not_exists(transactionId)",
     )
@@ -227,7 +194,7 @@ def _invoice_reference(transaction):
     legacy = transaction.get("invoiceKey")
     canonical = transaction.get("invoiceUrl")
     if legacy not in (None, "") and canonical not in (None, "") and legacy != canonical:
-        raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Transaction invoice fields conflict.")
+        raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Các trường invoice của giao dịch xung đột nhau.")
     object_key = legacy or canonical
     if (
         not isinstance(object_key, str)
@@ -235,21 +202,21 @@ def _invoice_reference(transaction):
         or any(part in ("", ".", "..") for part in object_key.split("/"))
         or "\\" in object_key
     ):
-        raise ApiError(404, "INVOICE_NOT_FOUND", "Transaction has no supported private invoice reference.")
+        raise ApiError(404, "INVOICE_NOT_FOUND", "Giao dịch không có chứng từ hợp lệ.")
     return object_key
 
 
 def _get_private_invoice(transaction_id):
-    transaction = _get_item(_transactions_table_name(), {"transactionId": transaction_id})
+    transaction = _get_item(table_name("TABLE_TRANSACTIONS"), {"transactionId": transaction_id})
     if not transaction or _is_upload_reservation(transaction):
-        raise ApiError(404, "TRANSACTION_NOT_FOUND", "Transaction not found.")
+        raise ApiError(404, "TRANSACTION_NOT_FOUND", "Không tìm thấy giao dịch.")
     object_key = _invoice_reference(transaction)
     reservation_id = transaction.get("invoiceReservationId")
     if reservation_id:
         if not isinstance(reservation_id, str) or not INVOICE_RESERVATION_PATTERN.fullmatch(reservation_id):
-            raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Transaction invoice reservation is invalid.")
+            raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Reservation chứng từ của giao dịch không hợp lệ.")
         reservation = _get_item(
-            _transactions_table_name(), {"transactionId": f"UPLOAD#{reservation_id}"}
+            table_name("TABLE_TRANSACTIONS"), {"transactionId": f"UPLOAD#{reservation_id}"}
         )
         if (
             not reservation
@@ -259,13 +226,13 @@ def _get_private_invoice(transaction_id):
             or reservation.get("attachedTransactionId") != transaction_id
             or reservation.get("s3Key") != object_key
         ):
-            raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Invoice reservation does not match the transaction.")
+            raise ApiError(409, "INVALID_INVOICE_REFERENCE", "Reservation chứng từ không khớp với giao dịch.")
     s3 = _s3_client()
     try:
         s3.head_object(Bucket=_invoices_bucket_name(), Key=object_key)
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
-            raise ApiError(404, "INVOICE_NOT_FOUND", "Invoice object was not found.") from error
+            raise ApiError(404, "INVOICE_NOT_FOUND", "Không tìm thấy object chứng từ.") from error
         raise
     download_url = s3.generate_presigned_url(
         "get_object",
@@ -280,34 +247,34 @@ def _get_private_invoice(transaction_id):
     })
 
 
+
 def _normalize_transaction_type(input_data):
     legacy_to_canonical = {"IN": "IMPORT", "OUT": "EXPORT"}
-    canonical_to_legacy = {value: key for key, value in legacy_to_canonical.items()}
+    canonical_values = set(legacy_to_canonical.values())
     request_type = input_data.get("type")
     request_canonical = input_data.get("canonicalType")
 
     if request_type in legacy_to_canonical:
         canonical_type = legacy_to_canonical[request_type]
         legacy_type = request_type
-    elif request_type in canonical_to_legacy:
+    elif request_type in canonical_values:
         canonical_type = request_type
-        legacy_type = canonical_to_legacy[request_type]
-    elif request_type is None and request_canonical in canonical_to_legacy:
+        legacy_type = next(k for k, v in legacy_to_canonical.items() if v == request_type)
+    elif request_type is None and request_canonical in canonical_values:
         canonical_type = request_canonical
-        legacy_type = canonical_to_legacy[request_canonical]
+        legacy_type = next(k for k, v in legacy_to_canonical.items() if v == request_canonical)
     else:
-        raise ApiError(400, "INVALID_TYPE", "type must be IN/OUT or IMPORT/EXPORT.")
+        raise ApiError(400, "INVALID_TYPE", "type phải là IN/OUT hoặc IMPORT/EXPORT.")
 
     if request_canonical is not None:
-        if request_canonical not in canonical_to_legacy:
-            raise ApiError(400, "INVALID_TYPE", "canonicalType must be IMPORT or EXPORT.")
+        if request_canonical not in canonical_values:
+            raise ApiError(400, "INVALID_TYPE", "canonicalType phải là IMPORT hoặc EXPORT.")
         if request_canonical != canonical_type:
-            raise ApiError(400, "FIELD_CONFLICT", "type and canonicalType conflict.")
+            raise ApiError(400, "FIELD_CONFLICT", "type và canonicalType xung đột nhau.")
     return legacy_type, canonical_type
 
 
 def _normalize_product_quantity(product):
-    """Lấy stockQuantity từ product, hỗ trợ cả field quantity và stockQuantity"""
     for field in ("stockQuantity", "quantity"):
         value = product.get(field)
         if value is None:
@@ -328,28 +295,27 @@ def _is_upload_reservation(transaction):
 
 
 def _validate_transaction(input_data):
+
     if input_data.get("invoiceUrl") not in (None, ""):
-        raise ApiError(400, "UPLOAD_REQUIRED", "Upload the invoice and send invoiceReservationId; direct URLs are not accepted.")
+        raise ApiError(400, "UPLOAD_REQUIRED", "Hãy upload chứng từ và gửi invoiceReservationId; không chấp nhận URL trực tiếp.")
     legacy_invoice_key = input_data.get("invoiceKey") or None
     if legacy_invoice_key is not None and (
         not isinstance(legacy_invoice_key, str) or len(legacy_invoice_key) > 1024
     ):
-        raise ApiError(400, "INVALID_INVOICE_KEY", "invoiceKey is invalid.")
+        raise ApiError(400, "INVALID_INVOICE_KEY", "invoiceKey không hợp lệ.")
     invoice_reservation_id = input_data.get("invoiceReservationId") or None
     if invoice_reservation_id is not None and (
         not isinstance(invoice_reservation_id, str)
         or not INVOICE_RESERVATION_PATTERN.fullmatch(invoice_reservation_id)
     ):
-        raise ApiError(400, "INVALID_INVOICE_RESERVATION", "invoiceReservationId is invalid.")
+        raise ApiError(400, "INVALID_INVOICE_RESERVATION", "invoiceReservationId không hợp lệ.")
     transaction_type, canonical_type = _normalize_transaction_type(input_data)
-    if transaction_type not in ("IN", "OUT"):
-        raise ApiError(400, "INVALID_TYPE", "type phải là IN hoặc OUT.")
     product_id = input_data.get("productId")
     if not isinstance(product_id, str) or not PRODUCT_ID_PATTERN.fullmatch(product_id):
         raise ApiError(400, "INVALID_PRODUCT_ID", "productId không hợp lệ.")
     amount = input_data.get("amount", input_data.get("quantity"))
     if "amount" in input_data and "quantity" in input_data and input_data["amount"] != input_data["quantity"]:
-        raise ApiError(400, "FIELD_CONFLICT", "amount and quantity conflict.")
+        raise ApiError(400, "FIELD_CONFLICT", "amount và quantity xung đột nhau.")
     if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
         raise ApiError(400, "INVALID_AMOUNT", "amount phải là số nguyên dương.")
     reason = input_data.get("reason", "").strip() if isinstance(input_data.get("reason"), str) else ""
@@ -362,9 +328,12 @@ def _validate_transaction(input_data):
     if supplier_id is not None and (not isinstance(supplier_id, str) or len(supplier_id) > 64):
         raise ApiError(400, "INVALID_SUPPLIER_ID", "supplierId không hợp lệ.")
     if transaction_type == "OUT" and supplier_id:
-        raise ApiError(400, "INVALID_SUPPLIER_ID", "Giao dịch OUT không nhận supplierId.")
+        raise ApiError(400, "INVALID_SUPPLIER_ID", "Giao dịch xuất kho không nhận supplierId.")
     return {
-        "type": transaction_type,
+        # FIX 4 (tiếp): Lưu canonical type ("IMPORT"/"EXPORT") vào field "type" trong DB
+        # để dashboard filter đúng. Field "legacyType" giữ "IN"/"OUT" cho backward compat.
+        "type": canonical_type,
+        "legacyType": transaction_type,
         "canonicalType": canonical_type,
         "productId": product_id,
         "amount": amount,
@@ -379,20 +348,30 @@ def _validate_transaction(input_data):
 
 def _serialize_transaction(transaction):
     if _is_upload_reservation(transaction):
-        raise ApiError(404, "TRANSACTION_NOT_FOUND", "Transaction not found.")
+        raise ApiError(404, "TRANSACTION_NOT_FOUND", "Không tìm thấy giao dịch.")
     compatible = dict(transaction)
     for field in ("amount", "quantity"):
         value = compatible.get(field)
         if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
             compatible[field] = int(value)
     invoice = compatible.get("invoiceKey") or compatible.get("invoiceUrl") or None
+    # Trả về cả type canonical lẫn legacyType để frontend tương thích
+    stored_type = compatible.get("type", "")
+    legacy_map = {"IMPORT": "IN", "EXPORT": "OUT"}
+    canonical_map = {"IN": "IMPORT", "OUT": "EXPORT"}
+    if stored_type in legacy_map:
+        canonical_type = stored_type
+        legacy_type = compatible.get("legacyType") or legacy_map.get(stored_type, stored_type)
+    else:
+        legacy_type = stored_type
+        canonical_type = compatible.get("canonicalType") or canonical_map.get(stored_type, stored_type)
     return {
         "transactionId": compatible["transactionId"],
         "timestamp": compatible.get("timestamp", compatible.get("createdAt")),
         "createdAt": compatible.get("createdAt", compatible.get("timestamp")),
         "performedBy": compatible["performedBy"],
-        "type": compatible["type"],
-        "canonicalType": compatible.get("canonicalType"),
+        "type": legacy_type,
+        "canonicalType": canonical_type,
         "productId": compatible["productId"],
         "productName": compatible.get("productName"),
         "amount": compatible.get("amount", compatible.get("quantity")),
@@ -438,14 +417,13 @@ def _idempotency_key(event):
     return key
 
 
-def _get_item(table_name, key):
-    table = dynamodb.Table(table_name)
+def _get_item(tbl_name, key):
+    table = dynamodb.Table(tbl_name)
     try:
         return table.get_item(Key=key, ConsistentRead=True).get("Item")
     except ClientError as err:
         if err.response.get("Error", {}).get("Code") == "ValidationException" and "schema" in str(err).lower():
-            # Khi bảng có composite primary key (ví dụ: HASH transactionId + RANGE createdAt)
-            # nhưng truy vấn chỉ có HASH key, tự động chuyển sang Query với Limit=1
+            # Bảng có composite key (HASH + RANGE) nhưng chỉ query bằng HASH → dùng Query
             key_name, key_val = next(iter(key.items()))
             try:
                 res = table.query(
@@ -472,9 +450,9 @@ def _respond_existing(transaction, request_hash):
 @with_error_handling
 def handler(event, context=None):
     require_any_group(event, ["Admin", "Staff"])
-    transactions_table = _transactions_table_name()
-    products_table = _products_table_name()
-    suppliers_table = _suppliers_table_name()
+    transactions_table = table_name("TABLE_TRANSACTIONS")
+    products_table = table_name("TABLE_PRODUCTS")
+    suppliers_table = table_name("TABLE_SUPPLIERS")
     method = event.get("httpMethod")
     path_transaction_id = (event.get("pathParameters") or {}).get("transactionId")
     resource = event.get("resource")
@@ -492,9 +470,10 @@ def handler(event, context=None):
         return _get_private_invoice(path_transaction_id)
 
     if method == "GET" and not path_transaction_id:
+
         try:
             page = query_page(
-                _table("TRANSACTIONS_TABLE"),
+                _table("TABLE_TRANSACTIONS"),
                 event,
                 IndexName="ByCreatedAt",
                 KeyConditionExpression="#gsi1pk = :partition",
@@ -503,11 +482,18 @@ def handler(event, context=None):
                 ScanIndexForward=True,
             )
         except ClientError as error:
-            if error.response.get("Error", {}).get("Code") == "ValidationException":
-                from ..common.dynamodb import scan_page
-                page = scan_page(_table("TRANSACTIONS_TABLE"), event, ["transactionId", "createdAt"])
-            else:
+            if error.response.get("Error", {}).get("Code") != "ValidationException":
                 raise
+
+            page = scan_page(_table("TABLE_TRANSACTIONS"), event, "transactionId")
+
+            page = {
+                **page,
+                "items": sorted(
+                    page["items"],
+                    key=lambda item: item.get("createdAt") or "",
+                ),
+            }
         transactions = [item for item in page["items"] if not _is_upload_reservation(item)]
         return success(
             [_serialize_transaction(item) for item in transactions],
@@ -529,7 +515,7 @@ def handler(event, context=None):
         invoice_reservation = None
         if invoice_reservation_id:
             if transaction_input["invoiceKey"] is not None:
-                raise ApiError(400, "FIELD_CONFLICT", "Send invoiceReservationId instead of an invoiceKey.")
+                raise ApiError(400, "FIELD_CONFLICT", "Gửi invoiceReservationId thay vì invoiceKey.")
             invoice_reservation = _invoice_reservation(
                 invoice_reservation_id,
                 subject,
@@ -541,7 +527,7 @@ def handler(event, context=None):
                 _verify_invoice_object(invoice_reservation)
         invoice_key = invoice_reservation["s3Key"] if invoice_reservation else transaction_input["invoiceKey"]
         if transaction_input["invoiceKey"] is not None and not invoice_reservation and not existing:
-            raise ApiError(400, "UPLOAD_REQUIRED", "Upload the invoice and send invoiceReservationId; direct object keys are not accepted.")
+            raise ApiError(400, "UPLOAD_REQUIRED", "Hãy upload chứng từ và gửi invoiceReservationId.")
         transaction_input["invoiceKey"] = invoice_key
         transaction_input["invoiceUrl"] = invoice_key
         request_hash = _request_hash({
@@ -554,15 +540,15 @@ def handler(event, context=None):
         })
         if existing and not _is_upload_reservation(existing):
             if invoice_reservation_id and existing.get("invoiceReservationId") != invoice_reservation_id:
-                raise ApiError(409, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key was used with a different invoice reservation.")
+                raise ApiError(409, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key đã được dùng với reservation chứng từ khác.")
             if not invoice_reservation_id and existing.get("invoiceReservationId"):
-                raise ApiError(409, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key was used with a different invoice reservation.")
+                raise ApiError(409, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key đã được dùng với reservation chứng từ khác.")
             existing_invoice_key = existing.get("invoiceKey") or existing.get("invoiceUrl")
             if invoice_key != existing_invoice_key:
-                raise ApiError(409, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key was used with a different invoice reference.")
+                raise ApiError(409, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key đã được dùng với chứng từ khác.")
             return _respond_existing(existing, request_hash)
         if existing:
-            raise ApiError(409, "TRANSACTION_CONFLICT", "Transaction identifier conflicts with an upload reservation.")
+            raise ApiError(409, "TRANSACTION_CONFLICT", "Transaction ID xung đột với một upload reservation.")
 
         product = _get_item(products_table, {"productId": transaction_input["productId"]})
         if not product:
@@ -571,16 +557,16 @@ def handler(event, context=None):
         if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 0:
             raise ApiError(409, "INVALID_STOCK_STATE", "Tồn kho sản phẩm không hợp lệ.")
         amount = transaction_input["amount"]
-        if transaction_input["type"] == "OUT" and quantity < amount:
+        if transaction_input["type"] == "EXPORT" and quantity < amount:
             raise ApiError(409, "INSUFFICIENT_STOCK", f"Không đủ tồn kho. Hiện có: {quantity}, yêu cầu xuất: {amount}.")
-        if quantity + (amount if transaction_input["type"] == "IN" else -amount) > 9007199254740991:
+        if quantity + (amount if transaction_input["type"] == "IMPORT" else -amount) > 9007199254740991:
             raise ApiError(409, "QUANTITY_LIMIT", "Số lượng tồn kho vượt giới hạn hỗ trợ.")
-        if transaction_input["type"] == "IN" and transaction_input["supplierId"]:
+        if transaction_input["type"] == "IMPORT" and transaction_input["supplierId"]:
             if not _get_item(suppliers_table, {"supplierId": transaction_input["supplierId"]}):
                 raise ApiError(400, "UNKNOWN_SUPPLIER", "Nhà cung cấp không tồn tại.")
 
         timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        resulting_quantity = quantity + (amount if transaction_input["type"] == "IN" else -amount)
+        resulting_quantity = quantity + (amount if transaction_input["type"] == "IMPORT" else -amount)
         transaction = {
             "transactionId": transaction_id,
             "timestamp": timestamp,
@@ -601,7 +587,7 @@ def handler(event, context=None):
             "#status": "status",
         }
         values = {
-            ":delta": amount if transaction_input["type"] == "IN" else -amount,
+            ":delta": amount if transaction_input["type"] == "IMPORT" else -amount,
             ":timestamp": timestamp,
             ":currentQuantity": quantity,
             ":status": "IN_STOCK" if resulting_quantity > 0 else "OUT_OF_STOCK",
@@ -609,7 +595,7 @@ def handler(event, context=None):
         stock_exists = "(attribute_exists(#quantity) OR attribute_exists(#stockQuantity))"
         stock_synchronized = "(attribute_not_exists(#quantity) OR attribute_not_exists(#stockQuantity) OR #quantity = #stockQuantity)"
         stock_snapshot = "((attribute_exists(#quantity) AND #quantity = :currentQuantity) OR (attribute_not_exists(#quantity) AND #stockQuantity = :currentQuantity))"
-        if transaction_input["type"] == "IN":
+        if transaction_input["type"] == "IMPORT":
             condition = (
                 f"attribute_exists(productId) AND {stock_exists} AND {stock_synchronized} "
                 f"AND {stock_snapshot} AND "
@@ -628,10 +614,13 @@ def handler(event, context=None):
             "#stockQuantity = if_not_exists(#stockQuantity, :currentQuantity) + :delta, "
             "#updatedAt = :timestamp, #status = :status"
         )
-        if transaction_input["type"] == "IN":
+        if transaction_input["type"] == "IMPORT":
             values[":maxQuantity"] = 9007199254740991 - amount
         else:
             values[":amount"] = amount
+
+
+        low_level_client = dynamodb.meta.client
         try:
             transact_items = [
                 {
@@ -694,7 +683,7 @@ def handler(event, context=None):
                     "ConditionExpression": "attribute_not_exists(transactionId)",
                 }
             })
-            _client().transact_write_items(TransactItems=transact_items)
+            low_level_client.transact_write_items(TransactItems=transact_items)
             return success(_serialize_transaction(transaction), 201)
         except Exception as error:
             error_response = getattr(error, "response", {})
@@ -707,9 +696,9 @@ def handler(event, context=None):
             if not latest:
                 raise ApiError(404, "PRODUCT_NOT_FOUND", "Không tìm thấy sản phẩm.") from error
             latest_quantity = _normalize_product_quantity(latest)
-            if transaction_input["type"] == "OUT" and latest_quantity < amount:
+            if transaction_input["type"] == "EXPORT" and latest_quantity < amount:
                 raise ApiError(409, "INSUFFICIENT_STOCK", f"Không đủ tồn kho. Hiện có: {latest_quantity}, yêu cầu xuất: {amount}.") from error
-            if transaction_input["type"] == "IN" and latest_quantity + amount > 9007199254740991:
+            if transaction_input["type"] == "IMPORT" and latest_quantity + amount > 9007199254740991:
                 raise ApiError(409, "QUANTITY_LIMIT", "Số lượng tồn kho vượt giới hạn hỗ trợ.") from error
             raise ApiError(409, "TRANSACTION_CONFLICT", "Giao dịch bị xung đột; có thể thử lại với cùng Idempotency-Key.") from error
     raise ApiError(404, "ROUTE_NOT_FOUND", "Không tìm thấy endpoint.")
